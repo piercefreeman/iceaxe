@@ -50,18 +50,48 @@ async with db.transaction():
     )
 ```
 
-Run the subscriber in a separate task with a dedicated `DBConnection` connected
-to the same database. Entering the context waits for registration; the iterator
-yields the validated concrete model variant, with the union inferred statically.
+For most `LISTEN` use cases, we recommend two separate underlying connections to
+the same database. Use your usual PgBouncer connection for querying or polling
+data, writes, and publishing notifications; transaction pooling is suitable for
+this connection. For listening, keep a long-lived connection directly to
+PostgreSQL or through [PgBouncer session pooling](https://www.pgbouncer.org/features.html).
+Wrap each in its own lightweight `DBConnection`.
+
+In this example, `query_dsn` points to the usual PgBouncer endpoint and
+`listener_dsn` points to a direct or session-pooled endpoint for the same database.
+Each `asyncpg.connect()` call opens a distinct connection, and `DBConnection`
+wraps it. Pass the query connection to handlers for their data reads and writes.
+The exit stack closes both connections when the subscriber task finishes,
+including if setup or a handler fails.
 
 ```python
-async with listener.listen(user_events) as events:
-    async for event in events:
-        if isinstance(event, UserCreated):
-            await handle_created(event)
-        else:
-            await handle_deleted(event)
+from contextlib import AsyncExitStack
+
+import asyncpg
+
+from iceaxe import DBConnection
+
+
+async with AsyncExitStack() as connections:
+    db = DBConnection(await asyncpg.connect(query_dsn))
+    connections.push_async_callback(db.close)
+
+    listener = DBConnection(await asyncpg.connect(listener_dsn))
+    connections.push_async_callback(listener.close)
+
+    async with listener.listen(user_events) as events:
+        async for event in events:
+            if isinstance(event, UserCreated):
+                await handle_created(db, event)
+            else:
+                await handle_deleted(db, event)
 ```
+
+Entering the listener context waits for registration; the iterator yields the
+validated concrete model variant, with the union inferred statically. The
+listener remains registered and outside transactions while handlers use `db`.
+One listener connection can subscribe to multiple channels. It retains a
+PostgreSQL backend session for its lifetime.
 
 The context unregisters its subscription on exit, including on exceptions and
 cancellation. Other subscriptions on the same connection and channel remain

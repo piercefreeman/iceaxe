@@ -316,6 +316,13 @@ a load balancer like `pgbouncer` to better scale to traffic. Notification listen
 a dedicated direct connection or PgBouncer session pooling; `LISTEN` does not work with
 transaction pooling. Publishing with `notify()` works with either pooling mode.
 
+For most `LISTEN` use cases, we recommend two separate underlying connections to the
+same database: your usual PgBouncer connection for querying or polling data and
+publishing notifications, and a long-lived direct or session-pooled connection for
+listening. Wrap each in its own lightweight `DBConnection`. This keeps the listener
+registered and outside transactions while the query connection fetches or updates
+data. The [Listen & Notify guide](docs/api/listen-notify/page.mdx) shows this setup.
+
 It's also worth noting the absence of request pooling in this initialization. This is a feature of many ORMs that lets you limit
 the overall connections you make to Postgres, and re-use these over time. We specifically don't offer request
 pooling as part of Iceaxe, despite being supported by our underlying engine `asyncpg`. This is a bit more
