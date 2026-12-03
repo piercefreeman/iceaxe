@@ -4,7 +4,7 @@ from datetime import date, datetime, time, timedelta
 from enum import Enum
 from inspect import isclass
 from typing import Annotated, Any, Callable, Literal, assert_never, get_args, get_origin
-from uuid import UUID
+from uuid import UUID, SafeUUID
 
 from pydantic import GetCoreSchemaHandler
 from pydantic_core import core_schema
@@ -230,6 +230,25 @@ def _get_single_subclass_converter(target_type: type[Any]) -> Callable[[Any], An
         and target_type.__init__ is UUID.__init__
         and target_type.__new__ is UUID.__new__
     )
+
+    if uuid_from_int:
+        # Equivalent to `target_type(int=value.int)` without UUID.__init__'s
+        # argument parsing, which dominates the cost of hydrating UUID columns.
+        object_new = object.__new__
+        object_setattr = object.__setattr__
+        unknown_safety = SafeUUID.unknown
+
+        def coerce_uuid(value: Any) -> Any:
+            if type(value) is target_type:
+                return value
+            if isinstance(value, UUID):
+                converted = object_new(target_type)
+                object_setattr(converted, "int", value.int)
+                object_setattr(converted, "is_safe", unknown_safety)
+                return converted
+            return target_type(str(value))
+
+        return coerce_uuid
 
     def coerce(value: Any) -> Any:
         if type(value) is target_type:

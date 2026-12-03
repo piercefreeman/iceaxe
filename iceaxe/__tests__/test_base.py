@@ -1,3 +1,5 @@
+import pickle
+from copy import copy, deepcopy
 from enum import StrEnum
 from typing import Annotated, Any, Generic, NewType, TypeVar, cast
 from uuid import UUID
@@ -83,9 +85,44 @@ def test_model_fields():
     assert User.model_fields["name"].annotation == str  # noqa: E721
     assert User.model_fields["name"].is_required() is True
 
-    # Check that the special fields exist with the right types
-    assert isinstance(User.model_fields["modified_attrs"], DBFieldInfo)
-    assert isinstance(User.model_fields["modified_attrs_callbacks"], DBFieldInfo)
+    # Change tracking is stored outside the pydantic schema
+    assert set(User.model_fields) == {"id", "name"}
+    assert "modified_attrs" not in User(id=1, name="a").model_dump()
+
+
+class TrackedUser(TableBase, autodetect=False):
+    id: int
+    name: str
+
+
+def test_modified_tracking_is_lazy_and_survives_copies():
+    # Defined at module level so pickle can import it.
+    user = TrackedUser(id=1, name="a")
+    assert not hasattr(user, "_iceaxe_modified_attrs")
+    assert not hasattr(user, "_iceaxe_modified_callbacks")
+    assert user.get_modified_attributes() == {}
+
+    user.name = "b"
+    assert user.get_modified_attributes() == {"name": "b"}
+    assert not hasattr(user, "_iceaxe_modified_callbacks")
+
+    for copied in (
+        copy(user),
+        user.model_copy(),
+        deepcopy(user),
+        pickle.loads(pickle.dumps(user)),
+    ):
+        assert copied == user
+        assert copied.get_modified_attributes() == {"name": "b"}
+        assert copied.modified_attrs is not user.modified_attrs
+
+    calls = []
+    user.register_modified_callback(calls.append)
+    user.id = 2
+    assert calls == [user]
+
+    user.clear_modified_attributes()
+    assert user.get_modified_attributes() == {}
 
 
 def test_model_fields_assignment_is_supported():

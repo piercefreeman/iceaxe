@@ -1,1 +1,3 @@
 include iceaxe/*.pyx
+include iceaxe/**/*.pyx
+include iceaxe/**/*.pxd

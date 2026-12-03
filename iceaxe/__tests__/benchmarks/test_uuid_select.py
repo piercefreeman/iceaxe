@@ -97,19 +97,16 @@ async def test_uuid_select_benchmark(db_connection: DBConnection, selection: str
     values = await db_connection.conn.fetch(sql, *variables)
 
     def decode():
-        return db_connection._cast_column_select_results(
-            optimize_exec_casting(values, query._select_raw, select_types),
-            query._select_raw,
-        )
+        return optimize_exec_casting(values, query._select_raw, select_types)
 
     def check_results(results: list[Any]):
         assert len(results) == row_count
         prefix = "uuid_select_benchmark_"
         for raw, result in zip(values, results, strict=True):
             if selection in ("model", "plain_model"):
-                assert result.model_dump(
-                    exclude={"modified_attrs", "modified_attrs_callbacks"}
-                ) == {name.removeprefix(prefix): value for name, value in raw.items()}
+                assert result.model_dump() == {
+                    name.removeprefix(prefix): value for name, value in raw.items()
+                }
                 expected_types = (
                     (RowID, OwnerID, GroupID, ParentID)
                     if selection == "model"

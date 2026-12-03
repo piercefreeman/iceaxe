@@ -1,3 +1,4 @@
+from copy import deepcopy
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -13,7 +14,11 @@ from pydantic.main import _model_construction
 from pydantic_core import PydanticUndefined
 
 from iceaxe.custom_typehints import wrap_simple_subclass_annotation
-from iceaxe.field import DBFieldClassDefinition, DBFieldInfo, Field
+from iceaxe.field import (
+    DBFieldClassDefinition,
+    DBFieldInfo,
+    Field as Field,  # Re-exported for `from iceaxe.base import Field`
+)
 from iceaxe.typing import transform_typehint
 
 
@@ -241,7 +246,44 @@ class IndexConstraint(BaseModel):
     """
 
 
+# Change tracking used to be stored in these pydantic fields. They are now slots on
+# TableBase, but the names stay reserved for callers that filter them out.
 INTERNAL_TABLE_FIELDS = ["modified_attrs", "modified_attrs_callbacks"]
+
+
+def _refuse_shared_mutation(self: Any, *args: Any, **kwargs: Any) -> Any:
+    raise TypeError(
+        "SharedFieldsSet is shared by several model instances; copy it before mutating"
+    )
+
+
+class SharedFieldsSet(set[str]):
+    """
+    A `__pydantic_fields_set__` shared by every row of one SELECT.
+
+    Rows hydrated from the same query set the same fields, so they can share one
+    set instead of allocating (and GC-tracking) a set per row. `TableBase`
+    replaces it with a private copy before anything can modify it: on attribute
+    assignment and when `model_fields_set` hands it out. Copies, deep copies and
+    pickles are plain sets. The mutating methods raise so that a path that
+    bypasses those hooks fails loudly instead of leaking into sibling rows.
+    """
+
+    __slots__ = ()
+
+    add = discard = remove = pop = clear = update = _refuse_shared_mutation
+    difference_update = intersection_update = _refuse_shared_mutation
+    symmetric_difference_update = _refuse_shared_mutation
+    __ior__ = __iand__ = __isub__ = __ixor__ = _refuse_shared_mutation
+
+    def __copy__(self) -> set[str]:
+        return set(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> set[str]:
+        return set(self)
+
+    def __reduce__(self) -> tuple[type[set[str]], tuple[list[str]]]:
+        return (set, (list(self),))
 
 
 class TableBase(BaseModel, metaclass=DBModelMetaclass):
@@ -282,6 +324,9 @@ class TableBase(BaseModel, metaclass=DBModelMetaclass):
 
     if TYPE_CHECKING:
         model_fields: ClassVar[dict[str, DBFieldInfo]]  # type: ignore
+        # Slots declared below. ClassVar keeps them out of the synthesized __init__.
+        _iceaxe_modified_attrs: ClassVar[dict[str, Any]]
+        _iceaxe_modified_callbacks: ClassVar[list[Callable[[Any], None]]]
 
     table_name: ClassVar[str] = PydanticUndefined  # type: ignore
     """
@@ -293,23 +338,54 @@ class TableBase(BaseModel, metaclass=DBModelMetaclass):
     Table constraints and indexes
     """
 
-    # Private methods
-    modified_attrs: dict[str, Any] = Field(default_factory=dict, exclude=True)
-    """
-    Dictionary of modified field values since instantiation or the last clear_modified_attributes() call.
-    Used to construct differential update queries.
-    """
+    # Change tracking lives in slots rather than pydantic fields. Fields would
+    # allocate a dict and a list for every instance, and SELECTs hydrate thousands
+    # of rows that are never modified. Those containers are GC-tracked, so they
+    # also make the garbage collector run far more often during large loads.
+    # The slots stay unset until the first write or callback registration.
+    __slots__ = ("_iceaxe_modified_attrs", "_iceaxe_modified_callbacks")
 
-    modified_attrs_callbacks: list[Callable[[Self], None]] = Field(
-        default_factory=list, exclude=True
-    )
-    """
-    List of callbacks to be called when the model is modified.
-    """
+    @property
+    def modified_attrs(self) -> dict[str, Any]:
+        """
+        Dictionary of modified field values since instantiation or the last clear_modified_attributes() call.
+        Used to construct differential update queries.
+        """
+        try:
+            return self._iceaxe_modified_attrs
+        except AttributeError:
+            modified_attrs: dict[str, Any] = {}
+            object.__setattr__(self, "_iceaxe_modified_attrs", modified_attrs)
+            return modified_attrs
+
+    @property
+    def modified_attrs_callbacks(self) -> list[Callable[[Self], None]]:
+        """
+        List of callbacks to be called when the model is modified.
+        """
+        try:
+            return self._iceaxe_modified_callbacks
+        except AttributeError:
+            callbacks: list[Callable[[Self], None]] = []
+            object.__setattr__(self, "_iceaxe_modified_callbacks", callbacks)
+            return callbacks
 
     @property
     def model_fields(self) -> dict[str, DBFieldInfo]:  # type: ignore
         return self.__class__.model_fields
+
+    @property
+    def model_fields_set(self) -> set[str]:
+        """
+        The set of fields that were explicitly set on this instance.
+        """
+        self._unshare_fields_set()
+        return self.__pydantic_fields_set__
+
+    def _unshare_fields_set(self) -> None:
+        fields_set = self.__pydantic_fields_set__
+        if type(fields_set) is SharedFieldsSet:
+            object.__setattr__(self, "__pydantic_fields_set__", set(fields_set))
 
     def __setattr__(self, name: str, value: Any) -> None:
         """
@@ -319,11 +395,53 @@ class TableBase(BaseModel, metaclass=DBModelMetaclass):
         :param name: Attribute name
         :param value: New value
         """
-        if name in self.__class__.model_fields:
+        self._unshare_fields_set()
+        if name in self.__class__.__pydantic_fields__:
             self.modified_attrs[name] = value
-            for callback in self.modified_attrs_callbacks:
-                callback(self)
+            try:
+                callbacks = self._iceaxe_modified_callbacks
+            except AttributeError:
+                callbacks = None
+            if callbacks:
+                for callback in callbacks:
+                    callback(self)
         super().__setattr__(name, value)
+
+    def __copy__(self) -> Self:
+        copied = super().__copy__()
+        try:
+            object.__setattr__(
+                copied, "_iceaxe_modified_attrs", dict(self._iceaxe_modified_attrs)
+            )
+        except AttributeError:
+            pass
+        return copied
+
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        copied = super().__deepcopy__(memo)
+        try:
+            object.__setattr__(
+                copied,
+                "_iceaxe_modified_attrs",
+                deepcopy(self._iceaxe_modified_attrs, memo),
+            )
+        except AttributeError:
+            pass
+        return copied
+
+    def __getstate__(self) -> dict[Any, Any]:
+        state = super().__getstate__()
+        try:
+            state["_iceaxe_modified_attrs"] = self._iceaxe_modified_attrs
+        except AttributeError:
+            pass
+        return state
+
+    def __setstate__(self, state: dict[Any, Any]) -> None:
+        modified_attrs = state.pop("_iceaxe_modified_attrs", None)
+        super().__setstate__(state)
+        if modified_attrs is not None:
+            object.__setattr__(self, "_iceaxe_modified_attrs", modified_attrs)
 
     def get_modified_attributes(self) -> dict[str, Any]:
         """
@@ -339,7 +457,10 @@ class TableBase(BaseModel, metaclass=DBModelMetaclass):
         Clear the tracking of modified attributes.
         Typically called after successfully saving changes to the database.
         """
-        self.modified_attrs.clear()
+        try:
+            self._iceaxe_modified_attrs.clear()
+        except AttributeError:
+            pass
 
     @classmethod
     def get_table_name(cls) -> str:
@@ -361,11 +482,7 @@ class TableBase(BaseModel, metaclass=DBModelMetaclass):
 
         :return: Dictionary of field names to field definitions
         """
-        return {
-            field: info
-            for field, info in cls.model_fields.items()
-            if field not in INTERNAL_TABLE_FIELDS
-        }
+        return dict(cls.model_fields)
 
     def register_modified_callback(self, callback: Callable[[Self], None]) -> None:
         """
@@ -375,22 +492,11 @@ class TableBase(BaseModel, metaclass=DBModelMetaclass):
 
     def __eq__(self, other: Any) -> bool:
         """
-        Compare two model instances, ignoring modified_attrs_callbacks.
+        Compare two model instances by field values, ignoring change tracking.
         This ensures that two models with the same data but different callbacks are considered equal.
         """
         if not isinstance(other, self.__class__):
             return False
 
-        # Get all fields except modified_attrs_callbacks
-        fields = {
-            field: value
-            for field, value in self.__dict__.items()
-            if field not in INTERNAL_TABLE_FIELDS
-        }
-        other_fields = {
-            field: value
-            for field, value in other.__dict__.items()
-            if field not in INTERNAL_TABLE_FIELDS
-        }
-
-        return fields == other_fields
+        # Tracking state lives in slots, so __dict__ holds only field values.
+        return self.__dict__ == other.__dict__

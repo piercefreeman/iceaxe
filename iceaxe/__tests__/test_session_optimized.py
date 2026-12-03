@@ -1,7 +1,7 @@
 import gc
 import weakref
 from typing import Any, cast
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
@@ -10,7 +10,6 @@ from pydantic import ValidationError, field_validator, model_validator
 from iceaxe import Field, TableBase, alias, func, select
 from iceaxe.custom_typehints import get_simple_subclass_kind
 from iceaxe.field import DBFieldInfo
-from iceaxe.session import DBConnection
 from iceaxe.session_optimized import optimize_exec_casting
 from iceaxe.typing import column, is_base_table, is_column, is_function_metadata
 
@@ -154,23 +153,28 @@ def test_column_casts_are_precomputed_and_preserve_other_results():
         ids: list[CustomUUID] | None
         count: int
 
-    connection = DBConnection(AsyncMock())
     raw = UUID(int=1)
-    selections = [Row.count, Row.id, Row.ids]
+    selections = (Row.count, Row.id, Row.ids)
+    rows = [
+        {"row_count": 3, "row_id": raw, "row_ids": [raw]},
+        {"row_count": 4, "row_id": None, "row_ids": None},
+    ] * 100
     with patch(
         "iceaxe.custom_typehints.get_simple_subclass_kind",
         wraps=get_simple_subclass_kind,
     ) as classify:
-        results = connection._cast_column_select_results(
-            [(3, raw, [raw]), (4, None, None)] * 100, selections
-        )
-    assert classify.call_count == 5  # One per field, plus two target subclasses.
+        results = decode(rows, selections)
+    # Conversions are resolved once per column, not once per row.
+    assert classify.call_count < 10
     assert results[0] == (3, raw, [raw])
     assert type(results[0][1]) is CustomUUID
     assert type(results[0][2][0]) is CustomUUID
     assert results[1] == (4, None, None)
-    unchanged = [1, 2]
-    assert connection._cast_column_select_results(unchanged, [Row.count]) is unchanged
+    assert decode([{"row_count": 1}, {"row_count": 2}], Row.count) == [1, 2]
+    assert (
+        type(decode([{"row_id": "00000000-0000-0000-0000-000000000001"}], Row.id)[0])
+        is CustomUUID
+    )
 
 
 def test_column_casts_preserve_custom_field_deserializers():
@@ -183,11 +187,12 @@ def test_column_casts_preserve_custom_field_deserializers():
 
     selected = column(Row.id)
     selected.field_definition = CustomField()
-    connection = DBConnection(AsyncMock())
-    assert connection._cast_column_select_results([1, None], [selected]) == [
-        "custom:1",
-        "custom:None",
-    ]
+    query = select(cast(Any, selected))
+    assert optimize_exec_casting(
+        [{"row_id": 1}, {"row_id": None}],
+        query._select_raw,
+        [(False, True, False)],
+    ) == ["custom:1", "custom:None"]
 
 
 def test_invalid_select_metadata():
