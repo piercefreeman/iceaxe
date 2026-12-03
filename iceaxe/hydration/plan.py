@@ -22,7 +22,8 @@ what pydantic would produce:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, fields as dataclass_fields
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -31,7 +32,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Callable, Union, get_args, get
 from uuid import UUID
 from weakref import WeakKeyDictionary
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import VERSION as PYDANTIC_VERSION, BaseModel, TypeAdapter
 from pydantic_core import PydanticUndefined
 
 from iceaxe.custom_typehints import (
@@ -40,6 +41,7 @@ from iceaxe.custom_typehints import (
     get_simple_subclass_kind,
 )
 from iceaxe.field import DBFieldInfo
+from iceaxe.logging import LOGGER
 from iceaxe.typing import is_union_type, resolve_typehint
 
 if TYPE_CHECKING:
@@ -82,8 +84,24 @@ EXACT_TYPES: dict[Any, tuple[type[Any], ...]] = {
     Decimal: (Decimal,),
 }
 
-# Config values that change how pydantic parses input. Any other value disables
-# the fast path for the model.
+#
+# Safety gates. The fast path relies on pydantic internals (how instances are laid
+# out and which hooks run during validation), so everything here is an allowlist:
+# anything not known to be safe sends the model through pydantic, which is slower
+# but never different.
+#
+
+MAX_VERIFIED_PYDANTIC = (2, 13)
+"""
+Newest pydantic minor release the fast path has been verified against. Newer
+releases fall back to validation until the hydration test suite passes on them
+and this is raised; `test_fast_path_is_verified_for_installed_pydantic` fails in
+the CI compatibility matrix as soon as a newer release appears.
+"""
+
+DISABLE_ENV_VAR = "ICEAXE_DISABLE_FAST_HYDRATION"
+"""Set to `1` to build every row through pydantic validation."""
+
 NEUTRAL_CONFIG: dict[str, Any] = {
     "strict": False,
     "str_strip_whitespace": False,
@@ -97,6 +115,74 @@ NEUTRAL_CONFIG: dict[str, Any] = {
     "coerce_numbers_to_str": False,
     "revalidate_instances": "never",
 }
+"""Config keys that change parsing, allowed only at their default value."""
+
+INERT_CONFIG_KEYS = frozenset(
+    {
+        # Accepted inputs are unchanged by these: they shape errors,
+        # serialization, schema output, or schema building.
+        "title",
+        "model_title_generator",
+        "field_title_generator",
+        "use_attribute_docstrings",
+        "json_schema_extra",
+        "json_schema_mode_override",
+        "json_schema_serialization_defaults_required",
+        "json_encoders",
+        "ser_json_timedelta",
+        "ser_json_temporal",
+        "ser_json_bytes",
+        "ser_json_inf_nan",
+        "serialize_by_alias",
+        "protected_namespaces",
+        "hide_input_in_errors",
+        "validation_error_cause",
+        "loc_by_alias",
+        "arbitrary_types_allowed",
+        "defer_build",
+        "frozen",
+        "validate_assignment",
+        "cache_strings",
+        "extra",
+    }
+)
+"""Config keys that may take any value without affecting hydration."""
+
+SAFE_DECORATOR_KINDS = frozenset(
+    {"field_serializers", "model_serializers", "computed_fields"}
+)
+"""Decorator categories that only affect output, never validation."""
+
+
+def _version_is_verified(version: str) -> bool:
+    major, minor = (int(part) for part in version.split(".")[:2])
+    return (2, 0) <= (major, minor) <= MAX_VERIFIED_PYDANTIC
+
+
+_fast_hydration_enabled = os.environ.get(DISABLE_ENV_VAR, "") not in {"1", "true"}
+_pydantic_verified = _version_is_verified(PYDANTIC_VERSION)
+if not _pydantic_verified:
+    LOGGER.info(
+        f"pydantic {PYDANTIC_VERSION} is newer than the iceaxe hydration fast path "
+        f"has been verified against; SELECT rows will be built with full validation"
+    )
+
+
+def set_fast_hydration(enabled: bool) -> None:
+    """
+    Turn the hydration fast path on or off for this process.
+
+    With it off, every selected row is built through `Model(**row)`. It can also
+    be disabled at startup with `ICEAXE_DISABLE_FAST_HYDRATION=1`.
+    """
+    global _fast_hydration_enabled
+    _fast_hydration_enabled = enabled
+    _PLAN_CACHE.clear()
+
+
+def fast_hydration_enabled() -> bool:
+    """Whether new hydration plans may use the fast path."""
+    return _fast_hydration_enabled and _pydantic_verified
 
 
 @dataclass(slots=True)
@@ -147,7 +233,7 @@ def get_hydration_plan(model: type[TableBase]) -> HydrationPlan:
 
 def build_hydration_plan(model: type[TableBase]) -> HydrationPlan:
     fields: list[FieldPlan] = []
-    fast = _model_allows_fast_path(model)
+    fast = fast_hydration_enabled() and _model_allows_fast_path(model)
 
     for name, info in model.model_fields.items():
         if info.exclude:
@@ -187,17 +273,18 @@ def _model_allows_fast_path(model: type[BaseModel]) -> bool:
         return False
 
     decorators = model.__pydantic_decorators__
-    if (
-        decorators.validators
-        or decorators.field_validators
-        or decorators.root_validators
-        or decorators.model_validators
-    ):
-        return False
+    for category in dataclass_fields(decorators):
+        if category.name not in SAFE_DECORATOR_KINDS and getattr(
+            decorators, category.name
+        ):
+            return False
 
-    config = model.model_config
-    for key, neutral in NEUTRAL_CONFIG.items():
-        value = config.get(key, neutral)
+    for key, value in model.model_config.items():
+        if key in INERT_CONFIG_KEYS:
+            continue
+        if key not in NEUTRAL_CONFIG:
+            return False
+        neutral = NEUTRAL_CONFIG[key]
         if value != neutral and not (neutral is False and value is None):
             return False
 
@@ -205,6 +292,8 @@ def _model_allows_fast_path(model: type[BaseModel]) -> bool:
 
 
 def _default_is_usable(info: DBFieldInfo) -> bool:
+    if info.validate_default:
+        return False
     if info.default_factory is not None:
         # Factories that read already-validated data need pydantic's validator.
         takes_data = getattr(
@@ -218,6 +307,9 @@ def _default_is_usable(info: DBFieldInfo) -> bool:
 
 def _classify_field(name: str, info: DBFieldInfo) -> FieldPlan | None:
     if info.discriminator is not None:
+        return None
+    # Rows are passed by field name; aliases change which names pydantic accepts.
+    if info.alias is not None or info.validation_alias is not None:
         return None
 
     subclass_metadata = [

@@ -13,7 +13,6 @@ from cpython.object cimport PyObject_GenericSetAttr
 
 from uuid import UUID, SafeUUID
 
-from iceaxe.base import SharedFieldsSet
 from iceaxe.hydration.plan import (
     KIND_ADAPTER,
     KIND_DEFAULT,
@@ -79,8 +78,7 @@ cdef TableDecoder build_table_decoder(object model, dict positions):
     decoder.fields = []
     decoder.selected = []
     decoder.has_defaults = False
-    # Rows of one query set the same fields, so they share a copy-on-write set.
-    decoder.shared_fields_set = SharedFieldsSet(plan.fields_set)
+    decoder.fields_set = plan.fields_set
     # Copying a dict that already holds every key skips the per-row resizes and
     # key insertions of building __dict__ from empty.
     decoder.dict_template = dict.fromkeys(field.name for field in plan.fields)
@@ -219,7 +217,7 @@ cdef object decode_table(TableDecoder decoder, object row, bint by_position):
 
     instance = _object_new(decoder.model)
     PyObject_GenericSetAttr(instance, _ATTR_DICT, data)
-    PyObject_GenericSetAttr(instance, _ATTR_FIELDS_SET, decoder.shared_fields_set)
+    PyObject_GenericSetAttr(instance, _ATTR_FIELDS_SET, set(decoder.fields_set))
     PyObject_GenericSetAttr(
         instance, _ATTR_EXTRA, {} if decoder.extra_allowed else None
     )

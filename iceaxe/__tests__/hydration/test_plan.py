@@ -1,6 +1,10 @@
 """Tests for `iceaxe.hydration.plan`: deciding how each model and field decodes."""
 
+import os
+import subprocess
+import sys
 from typing import Any
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
@@ -14,8 +18,14 @@ from pydantic import (
 from iceaxe import Field, TableBase
 from iceaxe.__tests__.hydration.helpers import OwnerID, Row
 from iceaxe.field import DBFieldInfo
-from iceaxe.hydration import build_hydration_plan, get_hydration_plan
+from iceaxe.hydration import (
+    build_hydration_plan,
+    fast_hydration_enabled,
+    get_hydration_plan,
+    set_fast_hydration,
+)
 from iceaxe.hydration.plan import (
+    DISABLE_ENV_VAR,
     KIND_ADAPTER,
     KIND_DEFAULT,
     KIND_ENUM,
@@ -24,6 +34,9 @@ from iceaxe.hydration.plan import (
     KIND_JSON,
     KIND_PASSTHROUGH,
     KIND_SUBCLASS,
+    MAX_VERIFIED_PYDANTIC,
+    PYDANTIC_VERSION,
+    _version_is_verified,
     get_column_converter,
     get_column_uuid_subclass,
     is_plain_uuid_subclass,
@@ -203,3 +216,94 @@ def test_other_annotations_validate_through_an_adapter(annotation: Any):
     [field] = get_hydration_plan(Other).fields
     assert field.kind == KIND_ADAPTER
     assert field.converter is not None
+
+
+def test_fast_path_is_verified_for_installed_pydantic():
+    # Fails in the CI compatibility matrix when a newer pydantic is released.
+    # Raise MAX_VERIFIED_PYDANTIC once the hydration tests pass on it.
+    assert _version_is_verified(PYDANTIC_VERSION), (
+        f"pydantic {PYDANTIC_VERSION} is newer than MAX_VERIFIED_PYDANTIC "
+        f"{MAX_VERIFIED_PYDANTIC}; the fast path is off until it is verified"
+    )
+    assert fast_hydration_enabled()
+
+
+def test_version_gate():
+    newest = ".".join(str(part) for part in MAX_VERIFIED_PYDANTIC)
+    assert _version_is_verified("2.0.0")
+    assert _version_is_verified(f"{newest}.9")
+    assert not _version_is_verified(
+        f"{MAX_VERIFIED_PYDANTIC[0]}.{MAX_VERIFIED_PYDANTIC[1] + 1}.0"
+    )
+    assert not _version_is_verified("3.0.0")
+    assert not _version_is_verified("1.10.0")
+
+
+def test_set_fast_hydration_rebuilds_plans():
+    assert get_hydration_plan(Row).fast
+    set_fast_hydration(False)
+    try:
+        assert not fast_hydration_enabled()
+        assert not get_hydration_plan(Row).fast
+    finally:
+        set_fast_hydration(True)
+    assert get_hydration_plan(Row).fast
+
+
+def test_disable_env_var_turns_the_fast_path_off():
+    script = (
+        "from iceaxe.hydration import fast_hydration_enabled;"
+        "print(fast_hydration_enabled())"
+    )
+    environment = {**os.environ, DISABLE_ENV_VAR: "1"}
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "False"
+
+
+def test_unknown_config_keys_use_pydantic():
+    class Inert(TableBase, autodetect=False):
+        model_config = ConfigDict(title="Inert", frozen=True, extra="forbid")
+        id: int
+
+    class Unknown(TableBase, autodetect=False):
+        model_config = ConfigDict(regex_engine="python-re")
+        id: int
+
+    assert get_hydration_plan(Inert).fast
+    assert not get_hydration_plan(Unknown).fast
+
+
+def test_decorator_kinds_outside_the_allowlist_use_pydantic():
+    class WithSerializer(TableBase, autodetect=False):
+        id: int
+
+        @field_serializer("id")
+        def serialize(self, value: int) -> str:
+            return str(value)
+
+    # Any decorator category not explicitly allowed (such as one added by a
+    # future pydantic release) disables the fast path.
+    assert build_hydration_plan(WithSerializer).fast
+    with patch(
+        "iceaxe.hydration.plan.SAFE_DECORATOR_KINDS",
+        frozenset({"model_serializers", "computed_fields"}),
+    ):
+        assert not build_hydration_plan(WithSerializer).fast
+
+
+def test_fields_with_aliases_or_validated_defaults_use_pydantic():
+    class Aliased(TableBase, autodetect=False):
+        id: int = Field(alias="identifier")
+
+    class ValidatedDefault(TableBase, autodetect=False):
+        id: int
+        hidden: str = Field(default="x", exclude=True, validate_default=True)
+
+    assert not get_hydration_plan(Aliased).fast
+    assert not get_hydration_plan(ValidatedDefault).fast

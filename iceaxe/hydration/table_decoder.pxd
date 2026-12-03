@@ -24,8 +24,8 @@ cdef class TableDecoder:
     cdef list selected
     # Every field name mapped to None, in declaration order.
     cdef dict dict_template
-    # One `SharedFieldsSet` for every row this decoder builds.
-    cdef object shared_fields_set
+    # Copied into each instance's __pydantic_fields_set__.
+    cdef frozenset fields_set
 
 
 cdef TableDecoder build_table_decoder(object model, dict positions)

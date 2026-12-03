@@ -12,5 +12,7 @@ these together for a SELECT.
 from iceaxe.hydration.plan import (
     HydrationPlan as HydrationPlan,
     build_hydration_plan as build_hydration_plan,
+    fast_hydration_enabled as fast_hydration_enabled,
     get_hydration_plan as get_hydration_plan,
+    set_fast_hydration as set_fast_hydration,
 )

@@ -251,41 +251,6 @@ class IndexConstraint(BaseModel):
 INTERNAL_TABLE_FIELDS = ["modified_attrs", "modified_attrs_callbacks"]
 
 
-def _refuse_shared_mutation(self: Any, *args: Any, **kwargs: Any) -> Any:
-    raise TypeError(
-        "SharedFieldsSet is shared by several model instances; copy it before mutating"
-    )
-
-
-class SharedFieldsSet(set[str]):
-    """
-    A `__pydantic_fields_set__` shared by every row of one SELECT.
-
-    Rows hydrated from the same query set the same fields, so they can share one
-    set instead of allocating (and GC-tracking) a set per row. `TableBase`
-    replaces it with a private copy before anything can modify it: on attribute
-    assignment and when `model_fields_set` hands it out. Copies, deep copies and
-    pickles are plain sets. The mutating methods raise so that a path that
-    bypasses those hooks fails loudly instead of leaking into sibling rows.
-    """
-
-    __slots__ = ()
-
-    add = discard = remove = pop = clear = update = _refuse_shared_mutation
-    difference_update = intersection_update = _refuse_shared_mutation
-    symmetric_difference_update = _refuse_shared_mutation
-    __ior__ = __iand__ = __isub__ = __ixor__ = _refuse_shared_mutation
-
-    def __copy__(self) -> set[str]:
-        return set(self)
-
-    def __deepcopy__(self, memo: dict[int, Any]) -> set[str]:
-        return set(self)
-
-    def __reduce__(self) -> tuple[type[set[str]], tuple[list[str]]]:
-        return (set, (list(self),))
-
-
 class TableBase(BaseModel, metaclass=DBModelMetaclass):
     """
     Base class for all database table models.
@@ -374,19 +339,6 @@ class TableBase(BaseModel, metaclass=DBModelMetaclass):
     def model_fields(self) -> dict[str, DBFieldInfo]:  # type: ignore
         return self.__class__.model_fields
 
-    @property
-    def model_fields_set(self) -> set[str]:
-        """
-        The set of fields that were explicitly set on this instance.
-        """
-        self._unshare_fields_set()
-        return self.__pydantic_fields_set__
-
-    def _unshare_fields_set(self) -> None:
-        fields_set = self.__pydantic_fields_set__
-        if type(fields_set) is SharedFieldsSet:
-            object.__setattr__(self, "__pydantic_fields_set__", set(fields_set))
-
     def __setattr__(self, name: str, value: Any) -> None:
         """
         Track modified attributes when fields are updated.
@@ -395,7 +347,6 @@ class TableBase(BaseModel, metaclass=DBModelMetaclass):
         :param name: Attribute name
         :param value: New value
         """
-        self._unshare_fields_set()
         if name in self.__class__.__pydantic_fields__:
             self.modified_attrs[name] = value
             try:

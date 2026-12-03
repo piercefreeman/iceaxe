@@ -5,12 +5,11 @@ Every decoded instance is compared with `Model(**row)` for the same row, since
 the fast path must be indistinguishable from pydantic validation.
 """
 
-import pickle
-from copy import copy, deepcopy
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
 from typing import Any
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
@@ -27,8 +26,7 @@ from iceaxe.__tests__.hydration.helpers import (
     raw_row,
     validated,
 )
-from iceaxe.base import SharedFieldsSet
-from iceaxe.hydration import get_hydration_plan
+from iceaxe.hydration import get_hydration_plan, set_fast_hydration
 from iceaxe.session import DBConnection
 
 
@@ -141,35 +139,39 @@ def test_hydrated_models_track_writes_and_copy():
     assert first.model_copy(update={"id": 9}).id == 9
 
 
-def test_rows_share_fields_set_until_written():
+def test_each_row_owns_its_fields_set():
     first, second = decode([raw_row(), raw_row(id=2)], Row)
-    shared = first.__pydantic_fields_set__
-    assert type(shared) is SharedFieldsSet
-    assert second.__pydantic_fields_set__ is shared
-    assert shared == get_hydration_plan(Row).fields_set
+    assert first.__pydantic_fields_set__ is not second.__pydantic_fields_set__
+    assert first.__pydantic_fields_set__ == get_hydration_plan(Row).fields_set
 
     first.hidden = ["x"]
-    assert "hidden" in first.__pydantic_fields_set__
-    assert "hidden" not in second.__pydantic_fields_set__
-    assert second.__pydantic_fields_set__ is shared
-
-
-def test_shared_fields_set_rows_copy_and_dump():
-    first, second = decode([raw_row(), raw_row(id=2)], Row)
-    shared = first.__pydantic_fields_set__
-
-    updated = first.model_copy(update={"hidden": ["y"]})
-    assert "hidden" in updated.model_fields_set
-    assert "hidden" not in shared
-
-    for copied in (copy(first), deepcopy(first), pickle.loads(pickle.dumps(first))):
-        copied.hidden = ["z"]
-        assert "hidden" not in shared
-
-    assert "hidden" not in first.model_dump(exclude_unset=True)
+    assert "hidden" in first.model_fields_set
+    assert "hidden" not in second.model_fields_set
     assert second.model_dump(exclude_unset=True) == validated(
         Row, raw_row(id=2)
     ).model_dump(exclude_unset=True)
+
+
+def test_disabled_fast_path_builds_every_row_with_pydantic():
+    calls: list[dict[str, Any]] = []
+    original_init = Row.__init__
+
+    def spy(self, **data):
+        calls.append(data)
+        original_init(self, **data)
+
+    rows = [raw_row(), raw_row(id=2)]
+    set_fast_hydration(False)
+    try:
+        with patch.object(Row, "__init__", spy):
+            results = decode(rows, Row)
+    finally:
+        set_fast_hydration(True)
+
+    assert len(calls) == 2
+    for raw, result in zip(rows, results, strict=True):
+        assert_identical(result, validated(Row, raw))
+    assert get_hydration_plan(Row).fast
 
 
 class RecordStatus(str, Enum):
