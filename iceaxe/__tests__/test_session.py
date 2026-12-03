@@ -1,16 +1,20 @@
+import asyncio
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from enum import StrEnum
 from json import dumps as json_dumps, loads as json_loads
-from typing import Any, Type
-from unittest.mock import AsyncMock, patch
+from typing import Annotated, Any, Literal, NewType, Type, TypeAlias, assert_type, cast
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
 import asyncpg
 import pytest
+import pytest_asyncio
 from asyncpg.connection import Connection
-from pydantic import BaseModel
-from typing_extensions import TypedDict
+from pydantic import BaseModel, Field as PydanticField, Json, ValidationError
+from typing_extensions import TypeAliasType, TypedDict
 
+from iceaxe import Channel
 from iceaxe.__tests__.conf_models import (
     ArtifactDemo,
     ComplexDemo,
@@ -1756,3 +1760,456 @@ async def test_query_error_includes_context(db_connection: DBConnection):
     assert isinstance(err, asyncpg.PostgresError)
     # Original exception is preserved
     assert isinstance(err.original, asyncpg.UndefinedColumnError)
+
+
+UserID = NewType("UserID", UUID)
+USER_ID = UserID(UUID(int=1))
+
+
+class UserCreated(BaseModel):
+    kind: Literal["created"] = "created"
+    user_id: UserID
+    name: str
+
+
+class UserDeleted(BaseModel):
+    kind: Literal["deleted"] = "deleted"
+    user_id: UserID
+
+
+UserEvent: TypeAlias = Annotated[
+    UserCreated | UserDeleted, PydanticField(discriminator="kind")
+]
+NamedUserEvent = TypeAliasType("NamedUserEvent", UserEvent)
+user_events = Channel[UserEvent]("user_events", UserEvent)
+
+
+class AliasedMessage(BaseModel):
+    user_id: UserID = PydanticField(alias="id")
+
+
+@pytest_asyncio.fixture
+async def notification_connections(
+    docker_postgres,
+) -> AsyncIterator[tuple[DBConnection, DBConnection]]:
+    listener = DBConnection(await asyncpg.connect(**docker_postgres))
+    try:
+        writer = DBConnection(await asyncpg.connect(**docker_postgres))
+        try:
+            yield listener, writer
+        finally:
+            await writer.close()
+    finally:
+        await listener.close()
+
+
+@pytest.fixture
+def mock_connection() -> DBConnection:
+    connection = MagicMock(spec=asyncpg.Connection)
+    connection.is_in_transaction.return_value = False
+    return DBConnection(connection)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("schema", "message"),
+    [
+        (UserEvent, UserCreated(user_id=USER_ID, name="Alice")),
+        (UserEvent, UserDeleted(user_id=USER_ID)),
+        (NamedUserEvent, UserCreated(user_id=USER_ID, name="Alice")),
+        (NamedUserEvent, UserDeleted(user_id=USER_ID)),
+        (list[UserEvent], [UserCreated(user_id=USER_ID, name="Alice")]),
+        (AliasedMessage, AliasedMessage(id=USER_ID)),
+        (Json[list[int]], "[1, 2]"),
+    ],
+)
+async def test_channel_round_trip(notification_connections, schema: Any, message: Any):
+    listener, writer = notification_connections
+    channel = Channel[Any]("round_trip", schema)
+    async with listener.listen(channel) as events:
+        await writer.notify(channel, message)
+        received = await asyncio.wait_for(anext(events), 3)
+    if schema == Json[list[int]]:
+        assert received == [1, 2]
+    else:
+        assert type(received) is type(message)
+        assert received == message
+
+
+@pytest.mark.asyncio
+async def test_union_typing_and_narrowing(notification_connections):
+    listener, writer = cast(tuple[DBConnection, DBConnection], notification_connections)
+    async with listener.listen(user_events) as events:
+        await writer.notify(user_events, UserCreated(user_id=USER_ID, name="Alice"))
+        event = await asyncio.wait_for(anext(events), 3)
+        assert_type(event, UserCreated | UserDeleted)
+        assert isinstance(event, UserCreated)
+        assert_type(event, UserCreated)
+        assert_type(event.user_id, UserID)
+        assert event.name == "Alice"
+
+
+@pytest.mark.asyncio
+async def test_notify_waits_for_commit_and_discards_rollback(notification_connections):
+    listener, writer = notification_connections
+    created = UserCreated(user_id=USER_ID, name="Alice")
+    deleted = UserDeleted(user_id=USER_ID)
+    async with listener.listen(user_events) as events:
+        pending = asyncio.create_task(anext(events))
+        try:
+            async with writer.transaction():
+                await writer.notify(user_events, created)
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(pending), 0.05)
+            assert await asyncio.wait_for(pending, 3) == created
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+        with pytest.raises(RuntimeError, match="rollback"):
+            async with writer.transaction():
+                await writer.notify(user_events, created)
+                raise RuntimeError("rollback")
+        await writer.notify(user_events, deleted)
+        assert await asyncio.wait_for(anext(events), 3) == deleted
+
+
+@pytest.mark.asyncio
+async def test_channel_names_and_payloads_are_quoted(notification_connections):
+    listener, writer = notification_connections
+    channel = Channel[str]('events"; SELECT 1; -- é', str)
+    message = "quotes ' \" and unicode é"
+    async with listener.listen(channel) as events:
+        await writer.notify(channel, message)
+        assert await asyncio.wait_for(anext(events), 3) == message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "not json",
+        '{"kind":"unknown"}',
+        '{"kind":"created","user_id":"00000000-0000-0000-0000-000000000001"}',
+    ],
+)
+async def test_invalid_incoming_messages_raise_in_consumer(
+    notification_connections, payload
+):
+    listener, writer = notification_connections
+    async with listener.listen(user_events) as events:
+        await writer.conn.execute("SELECT pg_notify($1, $2)", user_events.name, payload)
+        with pytest.raises(ValidationError):
+            await asyncio.wait_for(anext(events), 3)
+        message = UserDeleted(user_id=USER_ID)
+        await writer.notify(user_events, message)
+        assert await asyncio.wait_for(anext(events), 3) == message
+
+
+@pytest.mark.asyncio
+async def test_invalid_outgoing_message_never_reaches_database(mock_connection):
+    with pytest.raises(ValidationError):
+        await mock_connection.notify(user_events, {"kind": "unknown"})
+    mock_connection.conn.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["a" * 7998, "é" * 3999])
+async def test_payload_limit_counts_serialized_bytes(mock_connection, message):
+    with pytest.raises(ValueError, match="8000 bytes"):
+        await mock_connection.notify(Channel[str]("sized", str), message)
+    mock_connection.conn.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_largest_valid_payload(notification_connections):
+    listener, writer = notification_connections
+    channel = Channel[str]("sized", str)
+    message = "a" * 7997
+    async with listener.listen(channel) as events:
+        await writer.notify(channel, message)
+        assert await asyncio.wait_for(anext(events), 3) == message
+
+
+@pytest.mark.asyncio
+async def test_notify_preserves_database_error_type(mock_connection):
+    mock_connection.conn.execute.side_effect = asyncpg.InvalidParameterValueError("bad")
+    with pytest.raises(asyncpg.InvalidParameterValueError) as error:
+        await mock_connection.notify(Channel[str]("test", str), "hello")
+    assert isinstance(error.value, IceaxeQueryError)
+    assert error.value.sql_text == "SELECT pg_notify($1, $2)"
+
+
+@pytest.mark.asyncio
+async def test_subscription_cleanup_and_independent_listeners(notification_connections):
+    listener, writer = notification_connections
+    message = UserDeleted(user_id=USER_ID)
+    async with listener.listen(user_events) as outer:
+        with pytest.raises(RuntimeError, match="consumer failed"):
+            async with listener.listen(user_events) as inner:
+                await writer.notify(user_events, message)
+                assert await asyncio.wait_for(anext(outer), 3) == message
+                async for event in inner:
+                    assert event == message
+                    break
+                raise RuntimeError("consumer failed")
+        await writer.notify(user_events, message)
+        assert await asyncio.wait_for(anext(outer), 3) == message
+    assert await listener.conn.fetch("SELECT pg_listening_channels()") == []
+    with pytest.raises(StopAsyncIteration):
+        await anext(outer)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_removes_subscription(notification_connections):
+    listener, _ = notification_connections
+    ready = asyncio.Event()
+
+    async def consume():
+        async with listener.listen(user_events) as events:
+            ready.set()
+            await anext(events)
+
+    task = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(ready.wait(), 3)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert await listener.conn.fetch("SELECT pg_listening_channels()") == []
+
+
+@pytest.mark.asyncio
+async def test_disconnect_wakes_waiting_consumer(notification_connections):
+    listener, _ = notification_connections
+    async with listener.listen(user_events) as events:
+        pending = asyncio.create_task(anext(events))
+        await listener.close()
+        with pytest.raises(ConnectionError, match="connection closed"):
+            await asyncio.wait_for(pending, 3)
+
+
+@pytest.mark.asyncio
+async def test_scope_exit_wakes_waiting_consumer(notification_connections):
+    listener, _ = notification_connections
+    async with listener.listen(user_events) as events:
+        pending = asyncio.create_task(anext(events))
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(pending, 3)
+
+
+@pytest.mark.asyncio
+async def test_listen_rejects_underlying_transaction(notification_connections):
+    listener, _ = notification_connections
+    async with listener.conn.transaction():
+        with pytest.raises(RuntimeError, match="inside a transaction"):
+            async with listener.listen(user_events):
+                pytest.fail("Subscription must not start inside a transaction")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [0, -1, 1.5, float("nan")])
+async def test_listen_rejects_unbounded_queue(mock_connection, size):
+    with pytest.raises(ValueError, match="positive"):
+        async with mock_connection.listen(user_events, max_queue_size=size):
+            pytest.fail("Queue size must be positive")
+
+
+@pytest.mark.asyncio
+async def test_queue_overflow_fails_explicitly(mock_connection):
+    async with mock_connection.listen(user_events, max_queue_size=1) as events:
+        callback = mock_connection.conn.add_listener.call_args.args[1]
+        payload = UserDeleted(user_id=USER_ID).model_dump_json()
+        callback(mock_connection.conn, 1, user_events.name, payload)
+        callback(mock_connection.conn, 1, user_events.name, payload)
+        with pytest.raises(BufferError, match="overflow"):
+            await asyncio.wait_for(anext(events), 3)
+    mock_connection.conn.remove_listener.assert_awaited_once_with(
+        user_events.name, callback
+    )
+    mock_connection.conn.remove_termination_listener.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_registration_is_finished_and_removed(mock_connection):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def register(channel, callback):
+        started.set()
+        await release.wait()
+
+    mock_connection.conn.add_listener.side_effect = register
+
+    async def consume():
+        async with mock_connection.listen(user_events):
+            pytest.fail("Cancelled entry must not yield")
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(started.wait(), 3)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    callback = mock_connection.conn.add_listener.call_args.args[1]
+    mock_connection.conn.remove_listener.assert_awaited_once_with(
+        user_events.name, callback
+    )
+    mock_connection.conn.remove_termination_listener.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_failed_registration_removes_callbacks(mock_connection):
+    mock_connection.conn.add_listener.side_effect = RuntimeError("registration failed")
+    with pytest.raises(RuntimeError, match="registration failed"):
+        async with mock_connection.listen(user_events):
+            pytest.fail("Failed registration must not yield")
+    mock_connection.conn.remove_listener.assert_awaited_once()
+    mock_connection.conn.remove_termination_listener.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_cleanup_still_removes_subscription(mock_connection):
+    removing = asyncio.Event()
+    release = asyncio.Event()
+    removed = asyncio.Event()
+
+    async def unregister(channel, callback):
+        removing.set()
+        await release.wait()
+        removed.set()
+
+    mock_connection.conn.remove_listener.side_effect = unregister
+
+    async def consume():
+        async with mock_connection.listen(user_events):
+            pass
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(removing.wait(), 3)
+    task.cancel()
+    # Deliver cancellation while cleanup is blocked, then cancel it again.
+    await asyncio.sleep(0)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert removed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_subscription_rejects_concurrent_readers(mock_connection):
+    async with mock_connection.listen(user_events) as events:
+        pending = asyncio.create_task(anext(events))
+        await asyncio.sleep(0)
+        try:
+            with pytest.raises(RuntimeError, match="one reader"):
+                await anext(events)
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        callback = mock_connection.conn.add_listener.call_args.args[1]
+        message = UserDeleted(user_id=USER_ID)
+        callback(mock_connection.conn, 1, user_events.name, message.model_dump_json())
+        assert await anext(events) == message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_channel", [True, False])
+async def test_concurrent_subscription_lifecycles(
+    notification_connections, same_channel
+):
+    """Regression: concurrent LISTEN/UNLISTEN commands must not race on one connection."""
+    listener, writer = notification_connections
+    channels = [
+        Channel[str]("first", str),
+        Channel[str]("first" if same_channel else "second", str),
+    ]
+    ready = [asyncio.Event(), asyncio.Event()]
+    received = [asyncio.Event(), asyncio.Event()]
+    release = asyncio.Event()
+
+    async def consume(index: int):
+        async with listener.listen(channels[index]) as events:
+            ready[index].set()
+            result = await anext(events)
+            received[index].set()
+            await release.wait()
+            return result
+
+    tasks = [asyncio.create_task(consume(index)) for index in range(2)]
+    try:
+        await asyncio.wait_for(asyncio.gather(*(event.wait() for event in ready)), 3)
+        await writer.notify(channels[0], "hello")
+        if not same_channel:
+            await writer.notify(channels[1], "hello")
+        await asyncio.wait_for(asyncio.gather(*(event.wait() for event in received)), 3)
+        release.set()
+        assert await asyncio.wait_for(asyncio.gather(*tasks), 3) == ["hello", "hello"]
+    finally:
+        release.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert await listener.conn.fetch("SELECT pg_listening_channels()") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["add_listener", "remove_listener"])
+async def test_cancelled_stalled_subscription_terminates_connection(
+    mock_connection, operation
+):
+    """Regression: stalled registration or removal must not make cancellation hang."""
+    started = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def stall(channel, callback):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.set()
+
+    getattr(mock_connection.conn, operation).side_effect = stall
+
+    async def consume():
+        async with mock_connection.listen(user_events, timeout=0.05):
+            pass
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(started.wait(), 3)
+    task.cancel()
+    with pytest.raises(TimeoutError, match="subscription operation timed out"):
+        await asyncio.wait_for(task, 1)
+    mock_connection.conn.terminate.assert_called_once()
+    assert finished.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["add_listener", "remove_listener"])
+async def test_subscription_deadline_closes_stalled_postgres_connection(
+    notification_connections, operation
+):
+    """Regression: a stalled PostgreSQL operation must terminate at its deadline."""
+    listener, writer = notification_connections
+    original = getattr(asyncpg.Connection, operation)
+
+    async def stall(connection, *args):
+        await connection.execute("SELECT pg_sleep(1)")
+        await original(connection, *args)
+
+    with patch.object(asyncpg.Connection, operation, stall):
+        with pytest.raises(TimeoutError, match="subscription operation timed out"):
+            async with listener.listen(user_events, timeout=0.05):
+                pass
+    assert listener.conn.is_closed()
+    assert await writer.conn.fetchval("SELECT 1") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
+async def test_listen_rejects_unbounded_deadline(mock_connection, timeout):
+    with pytest.raises(ValueError, match="positive finite"):
+        async with mock_connection.listen(user_events, timeout=timeout):
+            pytest.fail("Subscription operations must have a finite deadline")

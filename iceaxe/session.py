@@ -1,8 +1,10 @@
+import asyncio
 import re
 from collections import defaultdict
+from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
 from inspect import isclass
-from math import ceil
+from math import ceil, isfinite
 from typing import (
     Any,
     Callable,
@@ -19,6 +21,7 @@ import asyncpg
 from typing_extensions import TypeVarTuple
 
 from iceaxe.base import DBFieldClassDefinition, DBFieldInfo, DBModelMetaclass, TableBase
+from iceaxe.channels import Channel, _Subscription
 from iceaxe.custom_typehints import get_simple_subclass_converter
 from iceaxe.exceptions import NoObjectFound, wrap_query_error
 from iceaxe.logging import LOGGER
@@ -136,6 +139,7 @@ class DBConnection:
         self.conn = conn
         self.obj_to_primary_key: dict[str, str | None] = {}
         self.in_transaction = False
+        self._listener_lock = asyncio.Lock()
         self.modification_tracker = ModificationTracker(uncommitted_verbosity)
 
     async def initialize_types(self, timeout: float = 60.0) -> None:
@@ -304,6 +308,99 @@ class DBConnection:
                 yield
             finally:
                 self.in_transaction = False
+
+    async def notify(self, channel: Channel[T], message: T) -> None:
+        """
+        Validate and publish an object on a typed notification channel.
+
+        The notification participates in the current transaction and is delivered
+        only after commit. Payloads must serialize to fewer than 8000 UTF-8 bytes.
+
+        ```python
+        await conn.notify(user_events, UserCreated(user_id=user.id, name=user.name))
+        ```
+        """
+        value = channel._adapter.validate_python(message)
+        payload = channel._adapter.dump_json(value, by_alias=True, round_trip=True)
+        if len(payload) >= 8000:
+            raise ValueError("Notification payloads must be smaller than 8000 bytes")
+
+        sql_text = "SELECT pg_notify($1, $2)"
+        variables = (channel.name, payload.decode("utf-8"))
+        try:
+            await self.conn.execute(sql_text, *variables)
+        except asyncpg.PostgresError as e:
+            raise wrap_query_error(e, sql_text, variables) from e
+
+    @asynccontextmanager
+    async def listen(
+        self, channel: Channel[T], *, max_queue_size: int = 1000, timeout: float = 10.0
+    ) -> AsyncIterator[AsyncIterator[T]]:
+        """
+        Subscribe to a channel and yield validated payload objects.
+
+        Use a dedicated connection outside transactions for the entire scope.
+        Entry waits for registration; exit removes only this subscription.
+        ``max_queue_size`` bounds buffered messages. Overflow raises ``BufferError``
+        and a disconnected connection raises ``ConnectionError`` in the iterator.
+        Invalid incoming payloads raise Pydantic ``ValidationError``.
+        Registration and removal each have a ``timeout`` in seconds. A timeout
+        terminates the dedicated connection and raises ``TimeoutError``.
+
+        ```python
+        async with listener.listen(user_events) as events:
+            async for event in events:
+                await handle_event(event)
+        ```
+        """
+        if self.conn.is_in_transaction():
+            raise RuntimeError(
+                "Cannot listen inside a transaction; use a dedicated connection"
+            )
+        if not isinstance(max_queue_size, int) or max_queue_size < 1:
+            raise ValueError("max_queue_size must be a positive integer")
+        if not isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be a positive finite number")
+
+        subscription = _Subscription(channel, max_queue_size)
+        self.conn.add_termination_listener(subscription._on_termination)
+        registration = asyncio.create_task(
+            self._run_listener_operation(
+                lambda: self.conn.add_listener(
+                    channel.name, subscription._on_notification
+                ),
+                timeout,
+            )
+        )
+
+        async def unregister() -> None:
+            try:
+                await registration
+            finally:
+                await self._run_listener_operation(
+                    lambda: self.conn.remove_listener(
+                        channel.name, subscription._on_notification
+                    ),
+                    timeout,
+                )
+
+        try:
+            # Finish registration even if entry is cancelled, so it can be removed.
+            await asyncio.shield(registration)
+            yield subscription
+        finally:
+            subscription._fail(StopAsyncIteration())
+            self.conn.remove_termination_listener(subscription._on_termination)
+            cleanup = asyncio.create_task(unregister())
+            cancelled = False
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    cancelled = True
+            cleanup.result()
+            if cancelled:
+                raise asyncio.CancelledError
 
     @overload
     async def exec(self, query: QueryBuilder[T, Literal["SELECT"]]) -> list[T]: ...
@@ -981,6 +1078,26 @@ class DBConnection:
         if next_migration_index is not None:
             for migration in migration_revisions[next_migration_index:]:
                 await migration._handle_up(self)
+
+    async def _run_listener_operation(
+        self, operation: Callable[[], Awaitable[None]], timeout: float
+    ) -> None:
+        async def locked_operation() -> None:
+            async with self._listener_lock:
+                await operation()
+
+        task = asyncio.create_task(locked_operation())
+        try:
+            done, _ = await asyncio.wait({task}, timeout=timeout)
+            if not done:
+                raise TimeoutError("Notification subscription operation timed out")
+            await task
+        finally:
+            if not task.done():
+                # Close the session before cancellation can leave a late LISTEN active.
+                self.conn.terminate()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     def _aggregate_models_by_table(self, objects: Sequence[TableBase]):
         """
