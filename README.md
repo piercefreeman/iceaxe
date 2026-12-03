@@ -303,7 +303,7 @@ Declare a shared channel with a Pydantic payload annotation, publish objects wit
 `await conn.notify(channel, message)`, and receive validated objects through
 `async with listener.listen(channel) as messages`. Channels support model types
 and named `Annotated` discriminated unions, with static typing on both sides.
-See [the connection reference](docs/api/connection/page.mdx#typed-notification-channels)
+See [Listen & Notify](docs/api/listen-notify/page.mdx)
 for a complete example and delivery semantics.
 
 ## Production
