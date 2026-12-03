@@ -7,6 +7,11 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, labeled]
+  # Weekly run so new pydantic releases are tested by the compatibility matrix
+  # (including the hydration fast-path equivalence tests) without waiting for
+  # the next push. Docs sync, full builds and releases don't run on schedule.
+  schedule:
+    - cron: "0 6 * * 1"
 jobs:
   test:
     runs-on: ${{ matrix.os }}
