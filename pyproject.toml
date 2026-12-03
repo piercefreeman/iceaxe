@@ -32,7 +32,7 @@ include = ["iceaxe", "iceaxe.*"]
 
 [tool.cython-build]
 packages = ["iceaxe"]
-include = ["iceaxe/*.pyx"]
+include = ["iceaxe/*.pyx", "iceaxe/**/*.pyx", "iceaxe/**/*.pxd"]
 
 [tool.pyright]
 venvPath = "."

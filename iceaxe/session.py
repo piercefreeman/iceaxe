@@ -20,9 +20,8 @@ from typing import (
 import asyncpg
 from typing_extensions import TypeVarTuple
 
-from iceaxe.base import DBFieldClassDefinition, DBFieldInfo, DBModelMetaclass, TableBase
+from iceaxe.base import DBFieldClassDefinition, DBModelMetaclass, TableBase
 from iceaxe.channels import Channel, _Subscription
-from iceaxe.custom_typehints import get_simple_subclass_converter
 from iceaxe.exceptions import NoObjectFound, wrap_query_error
 from iceaxe.logging import LOGGER
 from iceaxe.modifications import ModificationTracker
@@ -224,51 +223,6 @@ class DBConnection:
             dsn_parts.append(f"/{params.database}")
 
         return "".join(dsn_parts)
-
-    def _cast_column_select_results(
-        self,
-        results: list[Any],
-        select_raw: Sequence[Any],
-    ) -> list[Any]:
-        """
-        Apply field-level `from_db_value` casting to direct column selections.
-
-        The optimized select path already constructs full table objects with each
-        field deserialized through the model metadata. Direct column selections are
-        intentionally left as raw driver values for speed, which means subclass-backed
-        fields like `CustomUUID(UUID)` come back as the base database type instead of
-        the annotated runtime type. This helper restores that field-level coercion for
-        non-JSON column selects while leaving table, alias, and function selections on
-        the existing fast path.
-
-        """
-        column_casts: list[tuple[int, Callable[[Any], Any]]] = []
-        for index, raw_value in enumerate(select_raw):
-            if is_column(raw_value) and not raw_value.field_definition.is_json:
-                field = raw_value.field_definition
-                if type(field).from_db_value is not DBFieldInfo.from_db_value:
-                    converter = field.from_db_value
-                else:
-                    converter = get_simple_subclass_converter(
-                        field.annotation, to_db=False
-                    )
-                if converter is not None:
-                    column_casts.append((index, converter))
-
-        if not column_casts:
-            return results
-
-        if len(select_raw) == 1:
-            converter = column_casts[0][1]
-            return [converter(row) for row in results]
-
-        for result_index, row in enumerate(results):
-            row_values = list(cast(tuple[Any, ...], row))
-            for column_index, converter in column_casts:
-                row_values[column_index] = converter(row_values[column_index])
-            results[result_index] = tuple(row_values)
-
-        return results
 
     @asynccontextmanager
     async def transaction(self, *, ensure: bool = False):
@@ -475,11 +429,9 @@ class DBConnection:
                 for select_raw in query._select_raw
             ]
 
+            # Builds table models and applies each selected column's conversion
+            # (JSON decoding, custom from_db_value, simple subclasses) in one pass.
             result_all = optimize_exec_casting(values, query._select_raw, select_types)
-            result_all = self._cast_column_select_results(
-                result_all,
-                query._select_raw,
-            )
 
             # Only loop through results if we have verbosity enabled, since this logic otherwise
             # is wasted if no content will eventually be logged
