@@ -8,9 +8,10 @@ import pytest
 from pydantic import ValidationError, field_validator, model_validator
 
 from iceaxe import Field, TableBase, alias, func, select
+from iceaxe.__tests__.hydration.helpers import Row as HydrationRow, raw_row
 from iceaxe.custom_typehints import get_simple_subclass_kind
 from iceaxe.field import DBFieldInfo
-from iceaxe.session_optimized import optimize_exec_casting
+from iceaxe.session_optimized import GC_PAUSE_MIN_ROWS, optimize_exec_casting
 from iceaxe.typing import column, is_base_table, is_column, is_function_metadata
 
 
@@ -200,3 +201,42 @@ def test_invalid_select_metadata():
         optimize_exec_casting([], [int], [])
     with pytest.raises(TypeError, match="Unsupported select"):
         optimize_exec_casting([], [cast(Any, int)], [(False, False, False)])
+
+
+def test_gc_is_paused_for_large_results_and_restored():
+    rows = [raw_row(id=index) for index in range(GC_PAUSE_MIN_ROWS)]
+    seen_enabled: list[bool] = []
+    original_init = HydrationRow.__init__
+
+    assert gc.isenabled()
+    decode(rows, HydrationRow)
+    assert gc.isenabled()
+
+    # A failing row still re-enables the collector.
+    rows[-1] = raw_row(id=None)
+    with pytest.raises(ValidationError):
+        decode(rows, HydrationRow)
+    assert gc.isenabled()
+
+    # Fallback rows run while collection is paused.
+    def spy(self, **data):
+        seen_enabled.append(gc.isenabled())
+        original_init(self, **data)
+
+    with patch.object(HydrationRow, "__init__", spy):
+        decode([raw_row(id="1")] * GC_PAUSE_MIN_ROWS, HydrationRow)
+    assert seen_enabled and not any(seen_enabled)
+    assert gc.isenabled()
+
+    # Small results and a collector that was already off are left alone.
+    seen_enabled.clear()
+    with patch.object(HydrationRow, "__init__", spy):
+        decode([raw_row(id="1")], HydrationRow)
+    assert seen_enabled == [True]
+
+    gc.disable()
+    try:
+        decode(rows[:-1], HydrationRow)
+        assert not gc.isenabled()
+    finally:
+        gc.enable()

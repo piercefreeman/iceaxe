@@ -182,3 +182,24 @@ def test_model_validation_and_subclass_identity_are_preserved():
     ):
         with pytest.raises(ValidationError):
             cast(Any, Row)(**invalid)
+
+
+def test_plain_uuid_subclass_cast_matches_the_constructor():
+    class PlainID(UUID):
+        pass
+
+    converter = get_simple_subclass_converter(PlainID, to_db=False)
+    assert converter is not None
+    for value in (UUID(int=5), AsyncpgUUID("00000000-0000-0000-0000-000000000005")):
+        converted = converter(value)
+        expected = PlainID(int=value.int)
+        assert type(converted) is PlainID
+        assert converted == expected
+        assert hash(converted) == hash(expected)
+        assert converted.is_safe == expected.is_safe
+        assert converted.__dict__ == expected.__dict__
+
+    already = PlainID(int=6)
+    assert converter(already) is already
+    assert converter("00000000-0000-0000-0000-000000000007") == PlainID(int=7)
+    assert converter(None) is None

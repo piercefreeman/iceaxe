@@ -9,6 +9,7 @@ import pytest
 from iceaxe.__tests__.helpers import pyright_raises
 from iceaxe.base import (
     DBModelMetaclass,
+    SharedFieldsSet,
     TableBase,
 )
 from iceaxe.field import DBFieldInfo, Field
@@ -123,6 +124,66 @@ def test_modified_tracking_is_lazy_and_survives_copies():
 
     user.clear_modified_attributes()
     assert user.get_modified_attributes() == {}
+
+
+def with_shared_fields_set(user: TrackedUser) -> SharedFieldsSet:
+    shared = SharedFieldsSet(user.__pydantic_fields_set__)
+    object.__setattr__(user, "__pydantic_fields_set__", shared)
+    return shared
+
+
+def test_shared_fields_set_refuses_mutation():
+    shared = SharedFieldsSet({"id"})
+    for mutate in (
+        lambda: shared.add("name"),
+        lambda: shared.update({"name"}),
+        lambda: shared.discard("id"),
+        lambda: shared.remove("id"),
+        lambda: shared.pop(),
+        lambda: shared.clear(),
+        lambda: shared.difference_update({"id"}),
+        lambda: shared.intersection_update(set()),
+        lambda: shared.symmetric_difference_update({"name"}),
+    ):
+        with pytest.raises(TypeError, match="shared"):
+            mutate()
+    with pytest.raises(TypeError, match="shared"):
+        shared |= {"name"}
+    assert shared == {"id"}
+    assert shared | {"name"} == {"id", "name"}
+
+
+def test_shared_fields_set_copies_are_plain_sets():
+    shared = SharedFieldsSet({"id"})
+    for copied in (copy(shared), deepcopy(shared), pickle.loads(pickle.dumps(shared))):
+        assert type(copied) is set
+        assert copied == {"id"}
+
+
+def test_table_base_unshares_fields_set_before_writes():
+    first = TrackedUser(id=1, name="a")
+    second = TrackedUser(id=2, name="b")
+    shared = with_shared_fields_set(first)
+    object.__setattr__(second, "__pydantic_fields_set__", shared)
+
+    first.name = "changed"
+    assert type(first.__pydantic_fields_set__) is set
+    assert second.__pydantic_fields_set__ is shared
+
+    fields_set = second.model_fields_set
+    assert type(fields_set) is set
+    fields_set.add("extra")
+    assert "extra" not in shared
+
+    third = TrackedUser(id=3, name="c")
+    with_shared_fields_set(third)
+    for copied in (
+        copy(third),
+        deepcopy(third),
+        pickle.loads(pickle.dumps(third)),
+        third.model_copy(update={"name": "d"}),
+    ):
+        assert type(copied.__pydantic_fields_set__) is set
 
 
 def test_model_fields_assignment_is_supported():
