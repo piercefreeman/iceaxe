@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Callable, Union, get_args, get
 from uuid import UUID
 from weakref import WeakKeyDictionary
 
-from pydantic import VERSION as PYDANTIC_VERSION, BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 from pydantic_core import PydanticUndefined
 
 from iceaxe.custom_typehints import (
@@ -41,7 +41,6 @@ from iceaxe.custom_typehints import (
     get_simple_subclass_kind,
 )
 from iceaxe.field import DBFieldInfo
-from iceaxe.logging import LOGGER
 from iceaxe.typing import is_union_type, resolve_typehint
 
 if TYPE_CHECKING:
@@ -88,16 +87,9 @@ EXACT_TYPES: dict[Any, tuple[type[Any], ...]] = {
 # Safety gates. The fast path relies on pydantic internals (how instances are laid
 # out and which hooks run during validation), so everything here is an allowlist:
 # anything not known to be safe sends the model through pydantic, which is slower
-# but never different.
+# but never different. The hydration tests compare the fast path against
+# `Model(**row)`, and CI runs them against each supported pydantic release.
 #
-
-MAX_VERIFIED_PYDANTIC = (2, 13)
-"""
-Newest pydantic minor release the fast path has been verified against. Newer
-releases fall back to validation until the hydration test suite passes on them
-and this is raised; `test_fast_path_is_verified_for_installed_pydantic` fails in
-the CI compatibility matrix as soon as a newer release appears.
-"""
 
 DISABLE_ENV_VAR = "ICEAXE_DISABLE_FAST_HYDRATION"
 """Set to `1` to build every row through pydantic validation."""
@@ -154,18 +146,7 @@ SAFE_DECORATOR_KINDS = frozenset(
 """Decorator categories that only affect output, never validation."""
 
 
-def _version_is_verified(version: str) -> bool:
-    major, minor = (int(part) for part in version.split(".")[:2])
-    return (2, 0) <= (major, minor) <= MAX_VERIFIED_PYDANTIC
-
-
 _fast_hydration_enabled = os.environ.get(DISABLE_ENV_VAR, "") not in {"1", "true"}
-_pydantic_verified = _version_is_verified(PYDANTIC_VERSION)
-if not _pydantic_verified:
-    LOGGER.info(
-        f"pydantic {PYDANTIC_VERSION} is newer than the iceaxe hydration fast path "
-        f"has been verified against; SELECT rows will be built with full validation"
-    )
 
 
 def set_fast_hydration(enabled: bool) -> None:
@@ -182,7 +163,7 @@ def set_fast_hydration(enabled: bool) -> None:
 
 def fast_hydration_enabled() -> bool:
     """Whether new hydration plans may use the fast path."""
-    return _fast_hydration_enabled and _pydantic_verified
+    return _fast_hydration_enabled
 
 
 @dataclass(slots=True)

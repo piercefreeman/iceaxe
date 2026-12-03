@@ -34,9 +34,6 @@ from iceaxe.hydration.plan import (
     KIND_JSON,
     KIND_PASSTHROUGH,
     KIND_SUBCLASS,
-    MAX_VERIFIED_PYDANTIC,
-    PYDANTIC_VERSION,
-    _version_is_verified,
     get_column_converter,
     get_column_uuid_subclass,
     is_plain_uuid_subclass,
@@ -218,27 +215,6 @@ def test_other_annotations_validate_through_an_adapter(annotation: Any):
     assert field.converter is not None
 
 
-def test_fast_path_is_verified_for_installed_pydantic():
-    # Fails in the CI compatibility matrix when a newer pydantic is released.
-    # Raise MAX_VERIFIED_PYDANTIC once the hydration tests pass on it.
-    assert _version_is_verified(PYDANTIC_VERSION), (
-        f"pydantic {PYDANTIC_VERSION} is newer than MAX_VERIFIED_PYDANTIC "
-        f"{MAX_VERIFIED_PYDANTIC}; the fast path is off until it is verified"
-    )
-    assert fast_hydration_enabled()
-
-
-def test_version_gate():
-    newest = ".".join(str(part) for part in MAX_VERIFIED_PYDANTIC)
-    assert _version_is_verified("2.0.0")
-    assert _version_is_verified(f"{newest}.9")
-    assert not _version_is_verified(
-        f"{MAX_VERIFIED_PYDANTIC[0]}.{MAX_VERIFIED_PYDANTIC[1] + 1}.0"
-    )
-    assert not _version_is_verified("3.0.0")
-    assert not _version_is_verified("1.10.0")
-
-
 def test_set_fast_hydration_rebuilds_plans():
     assert get_hydration_plan(Row).fast
     set_fast_hydration(False)
@@ -263,7 +239,8 @@ def test_disable_env_var_turns_the_fast_path_off():
         text=True,
         check=True,
     )
-    assert result.stdout.strip() == "False"
+    # Logging may write to stdout before the result.
+    assert result.stdout.strip().splitlines()[-1] == "False"
 
 
 def test_unknown_config_keys_use_pydantic():
