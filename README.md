@@ -297,13 +297,31 @@ returns no rows.
 When a query fails, Iceaxe raises `IceaxeQueryError` with the SQL text and variables attached to
 the exception message while still preserving the original asyncpg exception type.
 
+## Typed notifications
+
+Declare a shared channel with a Pydantic payload annotation, publish objects with
+`await conn.notify(channel, message)`, and receive validated objects through
+`async with listener.listen(channel) as messages`. Channels support model types
+and named `Annotated` discriminated unions, with static typing on both sides.
+See [Listen & Notify](docs/api/listen-notify/page.mdx)
+for a complete example and delivery semantics.
+
 ## Production
 
 Note that underlying Postgres connection wrapped by `conn` will be alive for as long as your object is in memory. This uses up one
 of the allowable connections to your database. Your overall limit depends on your Postgres configuration
 or hosting provider, but most managed solutions top out around 150-300. If you need more concurrent clients
 connected (and even if you don't - connection creation at the Postgres level is expensive), you can adopt
-a load balancer like `pgbouncer` to better scale to traffic. More deployment notes to come.
+a load balancer like `pgbouncer` to better scale to traffic. Notification listeners require
+a dedicated direct connection or PgBouncer session pooling; `LISTEN` does not work with
+transaction pooling. Publishing with `notify()` works with either pooling mode.
+
+For most `LISTEN` use cases, we recommend two separate underlying connections to the
+same database: your usual PgBouncer connection for querying or polling data and
+publishing notifications, and a long-lived direct or session-pooled connection for
+listening. Wrap each in its own lightweight `DBConnection`. This keeps the listener
+registered and outside transactions while the query connection fetches or updates
+data. The [Listen & Notify guide](docs/api/listen-notify/page.mdx) shows this setup.
 
 It's also worth noting the absence of request pooling in this initialization. This is a feature of many ORMs that lets you limit
 the overall connections you make to Postgres, and re-use these over time. We specifically don't offer request

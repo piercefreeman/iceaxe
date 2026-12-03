@@ -1,3 +1,5 @@
+from iceaxe.channels import Channel as Channel
+
 from .alias_values import alias as alias
 from .base import (
     IndexConstraint as IndexConstraint,

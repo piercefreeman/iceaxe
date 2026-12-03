@@ -1,0 +1,139 @@
+# Listen & Notify
+
+Define a shared `Channel[T]` with a PostgreSQL channel name and a Pydantic payload
+annotation. The annotation can be a model, a named type alias, or an `Annotated`
+discriminated union. Both publishing and listening use the same channel object.
+
+```python
+# myapp/channels.py
+from typing import Annotated, Literal, TypeAlias
+
+from pydantic import BaseModel, Field
+
+from iceaxe import Channel
+from myapp.models.identifiers import UserID
+
+
+class UserCreated(BaseModel):
+    kind: Literal["created"] = "created"
+    user_id: UserID
+    name: str
+
+
+class UserDeleted(BaseModel):
+    kind: Literal["deleted"] = "deleted"
+    user_id: UserID
+
+
+UserEvent: TypeAlias = Annotated[
+    UserCreated | UserDeleted,
+    Field(discriminator="kind"),
+]
+
+user_events = Channel[UserEvent]("user_events", UserEvent)
+```
+
+`UserID` above is the application's Pydantic-compatible identifier type, such as
+`NewType("UserID", UUID)`. The explicit `Channel[UserEvent]` parameter preserves
+static typing; the second constructor argument supplies the runtime schema.
+Keep the channel name stable across deployments and compatible schema changes.
+
+Publish model instances using your regular connection. Notifications participate
+in its current transaction: a commit delivers them, and a rollback discards them.
+
+```python
+async with db.transaction():
+    await db.insert([user])
+    await db.notify(
+        user_events,
+        UserCreated(user_id=user.id, name=user.name),
+    )
+```
+
+For most `LISTEN` use cases, we recommend two separate underlying connections to
+the same database. Use your usual PgBouncer connection for querying or polling
+data, writes, and publishing notifications; transaction pooling is suitable for
+this connection. For listening, keep a long-lived connection directly to
+PostgreSQL or through [PgBouncer session pooling](https://www.pgbouncer.org/features.html).
+Wrap each in its own lightweight `DBConnection`.
+
+In this example, `query_dsn` points to the usual PgBouncer endpoint and
+`listener_dsn` points to a direct or session-pooled endpoint for the same database.
+Each `asyncpg.connect()` call opens a distinct connection, and `DBConnection`
+wraps it. Pass the query connection to handlers for their data reads and writes.
+The exit stack closes both connections when the subscriber task finishes,
+including if setup or a handler fails.
+
+```python
+from contextlib import AsyncExitStack
+
+import asyncpg
+
+from iceaxe import DBConnection
+
+
+async with AsyncExitStack() as connections:
+    db = DBConnection(await asyncpg.connect(query_dsn))
+    connections.push_async_callback(db.close)
+
+    listener = DBConnection(await asyncpg.connect(listener_dsn))
+    connections.push_async_callback(listener.close)
+
+    async with listener.listen(user_events) as events:
+        async for event in events:
+            if isinstance(event, UserCreated):
+                await handle_created(db, event)
+            else:
+                await handle_deleted(db, event)
+```
+
+Entering the listener context waits for registration; the iterator yields the
+validated concrete model variant, with the union inferred statically. The
+listener remains registered and outside transactions while handlers use `db`.
+One listener connection can subscribe to multiple channels. It retains a
+PostgreSQL backend session for its lifetime.
+
+The context unregisters its subscription on exit, including on exceptions and
+cancellation. Other subscriptions on the same connection and channel remain
+active. It leaves the connection open for its owner to close.
+Each iterator supports one reader at a time; open separate subscriptions for
+independent consumers.
+
+Each channel caches a Pydantic `TypeAdapter` for the complete annotation. Publishing
+validates the object using Pydantic's normal validation rules and serializes it as
+JSON with aliases and round-trip serialization enabled. Model-instance revalidation
+follows the model's `revalidate_instances` setting. Incoming JSON is validated
+against the channel schema; invalid messages raise `ValidationError` in the
+consumer. A consumer that catches that error can continue reading later messages.
+
+## Listener lifetime and delivery
+
+- Keep the listener outside transactions for its entire lifetime. Entry inside an
+  active transaction raises `RuntimeError`. Perform handler database work on
+  another connection.
+- Use a direct PostgreSQL connection or PgBouncer session pooling. Transaction
+  pooling supports publishing notifications but cannot support `LISTEN`.
+- Own a long-running listener at application lifetime. The Mountaineer request
+  dependency closes its connection when the request finishes.
+- Registration must finish before publishing. When loading an initial snapshot,
+  register first, then read the snapshot on another connection, then consume
+  notifications. Treat notifications as prompts to read authoritative state.
+- Disconnection raises `ConnectionError`. Notifications have no replay for
+  disconnected subscribers; reconnection and reconciliation belong to the caller.
+- Registration and removal are serialized across subscriptions on the connection.
+  Each operation has a 10-second deadline, including time waiting for another
+  subscription operation. Set a positive, finite `timeout` on `listen()` to change
+  it. A stalled operation raises `TimeoutError` and terminates the dedicated
+  connection, waking its other subscribers. Cancellation waits for this bounded
+  cleanup so a late registration cannot leak.
+- Each subscription buffers up to 1,000 messages by default. Set a positive
+  `max_queue_size` on `listen()` to change this bound. Overflow fails the iterator
+  with `BufferError`; the caller should exit the scope and reconcile its state.
+- Channel names must contain 1–63 UTF-8 bytes and cannot contain null bytes.
+  Serialized JSON payloads must be smaller than 8,000 bytes. Store larger data in
+  a table and send its identifier. Notifications are visible to database users
+  who listen on the channel.
+- PostgreSQL may combine identical channel/payload notifications within one
+  transaction. Listening provides broadcast signals, not durable job delivery.
+
+::: iceaxe.channels.Channel
